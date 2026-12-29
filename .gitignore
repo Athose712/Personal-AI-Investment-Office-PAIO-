@@ -1,0 +1,35 @@
+# Local credentials and environments
+.env
+.env.*
+.venv/
+.python/
+# Runtime data, reports, models and conversations
+/data/
+/artifacts/
+*.duckdb
+*.duckdb.wal
+*.joblib
+# Machine-local handoff and historical execution records
+/HANDOFF.md
+/docs/local-*
+/docs/validation*
+/docs/*-validation-*.md
+# Generated files
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.DS_Store
+._*
+/dist/
+/build/
+*.egg-info/
+# Local tools, credentials and market data
+/.claude/
+/.orchestration/
+.venv-*/
+*.pem
+*.key
+*.p12
+*.sqlite*
+*.parquet
+*.duckdb.*

@@ -1,5 +1,6 @@
-"""CNEquity 独立环境中的只读查询。"""
+"""隔离 CNEquity 查询与显式本地入库。"""
 import json
+import re
 import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -51,7 +52,8 @@ def _financial_versions(read, config, symbols, as_of):
     return accepted, json.loads(disputed.write_json())
 
 
-def lake_data(kind, symbols, root, start=None, end=None, adjust='none', as_of=None):
+def lake_data(kind, symbols, root, start=None, end=None, adjust='none', as_of=None,
+              revision_map=None, require_replayable=False):
     """完整性按请求的公司和交易日判断，财报仅判断是否有严格时点可见的记录。"""
     if not root or not Path(root).expanduser().is_dir():
         raise ValueError('请指定已有的 CNEquity 本地数据目录')
@@ -68,7 +70,14 @@ def lake_data(kind, symbols, root, start=None, end=None, adjust='none', as_of=No
     from cnequity.query import load_with_receipt
 
     config = Config(data_root=Path(root).expanduser().resolve())
-    read = load_with_receipt(dataset, config=config, symbols=symbols, **options)
+    if revision_map is not None:
+        from cnequity.query.receipt import _dependencies
+        if (set(revision_map) != _dependencies(dataset, options, config)
+                or any(not isinstance(v, str) or not re.fullmatch('[a-zA-Z0-9_-]{1,128}', v) for v in revision_map.values())):
+            raise ValueError('冻结版本未完整覆盖查询依赖')
+        options['revision_map'] = revision_map
+    read = load_with_receipt(dataset, config=config, symbols=symbols,
+                             require_replayable=require_replayable or revision_map is not None, **options)
     frame = read.frame
     if kind == 'financials':
         frame, conflicts = _financial_versions(read, config, symbols, as_of)
@@ -82,19 +91,29 @@ def lake_data(kind, symbols, root, start=None, end=None, adjust='none', as_of=No
         if any(row.get('pit_is_exact') is not True for row in records):
             raise ValueError('严格时点查询返回了无法验证的财报')
         result['version_conflicts'] = conflicts
-        if conflicts:
+        from .cn_lake import financial_checks
+        financial_checks(result, config.data_root)
+        if conflicts or any(c['status'] == 'conflict' for c in result['balance_checks']):
             return dict(result, status='review_required')
+        if any(c['status'] == 'incomplete' for c in result['balance_checks']):
+            return dict(result, status='partial')
         return dict(result, status='no_results' if not records else 'partial' if missing else 'complete')
 
     from cnequity.quality.unit_checks import _implied_price_findings_from_frame
     from cnequity.query.calendar import list_trading_dates
+    from .cn_lake import check_bar_inputs
 
+    check_bar_inputs(records, config.data_root)
     first, last = date.fromisoformat(start), date.fromisoformat(end)
     sessions = {day.isoformat() for day in list_trading_dates(config, first, last)}
     result.update(check_bars(records, symbols, sessions, adjust))
     result['findings'] = _implied_price_findings_from_frame(config, read.frame, first, last)
     if result['findings'] and records:
         result['status'] = 'partial'
+    missing_prices = any(set(g['fields']) - {'amount'} for g in result['missing_fields'])
+    result['price_ready'] = bool(records) and not any((missing, result['missing_days'], result['invalid_bars'],
+                                                      result['findings'], missing_prices))
+    result['amount_ready'] = result['price_ready'] and not result['missing_amount']
     return result
 
 
@@ -197,7 +216,12 @@ if __name__ == '__main__':
     else:
         from equitylake_core import catalog
         catalog.ensure_extensions = _local_extensions
+        if request['kind'] == 'ingest':
+            from .cn_lake import commit_import
+            print(json.dumps(commit_import(request), ensure_ascii=False, allow_nan=False))
+            sys.exit(0)
         result = lake_data(**request)
     result['provider'] = 'CNEquity ' + cnequity.__version__
-    result['query'] = {k: v for k, v in request.items() if k != 'root' and v is not None}
+    result['query'] = {k: v for k, v in request.items()
+                       if k not in ('root', 'revision_map', 'require_replayable') and v is not None}
     print(json.dumps(result, default=lambda value: value.isoformat(), ensure_ascii=False, allow_nan=False))

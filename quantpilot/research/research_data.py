@@ -10,14 +10,15 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlencode
 
-from .acquisition import validate_range, validate_symbol
+from .acquisition import cn_symbol, validate_range, validate_symbol
 from .source_policy import BARS, source_catalog, validate_route
 from .evidence import MARKET_TZ, check_date, timestamp, today, valid_date
 from .estimate_history import earnings_surprise, get_estimate_history
 from .filing_research import extract_tables, search_filings
+from .financial_records import PERIOD_END, end_date
 from .industry_releases import industry_release
 from .investment_providers import DataUnavailable, request_bytes
-from .context import json_text, sha, strict_json
+from .context import content_hash, json_text, sha, strict_json
 from .research_tools import locate
 
 HOST = 'datacenter-web.eastmoney.com'
@@ -93,7 +94,7 @@ def _query(report, key, subject, *, cutoff=None, date_field='NOTICE_DATE', page=
     return dict(snapshot, pages=pages), rows
 
 
-def get_financial_history(symbol, statement, cutoff, page=1):
+def _financial_page(symbol, statement, cutoff, page):
     if statement not in STATEMENTS:
         raise ValueError('请选择 income、balance 或 cashflow')
     result, rows = _query('RPT_DMSK_FN_' + statement.upper(), 'SECURITY_CODE', symbol,
@@ -108,9 +109,98 @@ def get_financial_history(symbol, statement, cutoff, page=1):
                 measurement='stock' if statement == 'balance' else 'year_to_date')
 
 
-def get_financial_batch(symbols, cutoff, max_queries):
+def _history_options(period_end, lake, cutoff):
+    if period_end is not None and (check_date(period_end)[5:] not in PERIOD_END.values()
+                                   or period_end > timestamp(cutoff, '研究截止').astimezone(MARKET_TZ).date().isoformat()):
+        raise ValueError('报告期须为研究截止前的季度末')
+    if lake is not None and not Path(lake).is_dir():
+        raise ValueError('请指定已存在的本地 CNEquity 数据湖')
+
+
+def _verified_history(symbols, through, lake):
+    """Only QP facts tied to a retained original and a replayable strict read."""
+    fields = dict(total_assets='TOTAL_ASSETS', total_liabilities='TOTAL_LIABILITIES',
+                  total_equity='TOTAL_EQUITY', net_profit='PARENT_NETPROFIT',
+                  net_profit_attributable='PARENT_NETPROFIT', operating_cash_flow='NETCASH_OPERATE')
+    by_period = {}
+    for start in range(0, len(symbols), 20):
+        read = cn_data('financials', symbols[start:start+20], lake=lake, as_of=through, require_replayable=True)
+        refs = {r['id']: r for r in read.get('evidence', [])}
+        for fact in read.get('financial_records', []):
+            field = fields.get(fact['key'])
+            ref = refs.get(fact['evidence_id'])
+            if (not field or not ref or fact['status'] != 'usable' or fact['unit'] != '元'
+                    or fact['currency'] != 'CNY' or fact['scope'] != 'group'
+                    or not fact.get('revision_id') or not fact.get('dataset_revision_id')
+                    or timestamp(ref['retrieved_at'], '取得').astimezone(MARKET_TZ).date().isoformat() > through):
+                continue
+            key = fact['entity'].removeprefix('CN_A:')[:6], end_date(fact['period'])
+            by_period.setdefault(key, {})[field] = dict(
+                value=fact['value'], unit='CNY', revision_id=fact['revision_id'],
+                dataset_revision_id=fact['dataset_revision_id'], evidence_id=ref['id'], locator=ref['locator'],
+                url=ref['url'], source_sha256=ref['source_sha256'], retrieved_at=ref['retrieved_at'],
+                published_at=ref['published_at'])
+    return by_period
+
+
+def _period_holes(days):
+    # Flag one skipped quarter between neighbouring disclosures, not annual-only history.
+    ends = ('03-31', '06-30', '09-30', '12-31')
+    quarters = {int(d[:4])*4 + ends.index(d[5:]) for d in days if d[5:] in ends}
+    for q in quarters:
+        if q+2 in quarters and q+1 not in quarters:
+            year, index = divmod(q+1, 4)
+            yield f'{year:04}-{ends[index]}'
+
+
+def _history_coverage(results, pagination, period_end, lake):
+    coverage = dict(pagination=pagination, requested_period=period_end, gaps=[],
+                    time_eligibility='unverified', source=HOST,
+                    note='分页结束不证明历史版本齐全。缺期不代表未披露，须按披露目录、原件和截止时已取得的版本补核。')
+    if pagination != 'complete':
+        return coverage
+    periods, union = {}, {}
+    for page in results:
+        symbol = page['symbol']
+        days = {r['period_end'] for r in page['records']}
+        periods.setdefault((symbol, page['statement']), set()).update(days)
+        union.setdefault(symbol, set()).update(days)
+    for (symbol, statement), days in periods.items():
+        first = min(days, default='')
+        expected = {d for d in union[symbol] if d >= first}
+        expected.update(d for d in _period_holes(union[symbol]) if d >= first)
+        if period_end:
+            expected.add(period_end)
+        for day in sorted(expected - days):
+            coverage['gaps'].append(dict(symbol=symbol, statement=statement, period_end=day,
+                                         basis='requested' if day == period_end else
+                                         'other_statement' if day in union[symbol] else 'quarter_gap'))
+    symbols = sorted({r['symbol'] for r in coverage['gaps']})
+    local = _verified_history(symbols, results[0]['through'], lake) if lake is not None and symbols else {}
+    for gap in coverage['gaps']:
+        items = local.get((gap['symbol'], gap['period_end']), {})
+        required = STATEMENTS[gap['statement']]
+        gap['verified_items'] = {k: items[k] for k in required if k in items}
+        gap['missing_fields'] = [k for k in required if k not in items]
+        gap['version_status'] = ('not_checked' if lake is None else 'no_verified_version' if not gap['verified_items']
+                                 else 'partial' if gap['missing_fields'] else 'verified')
+    return coverage
+
+
+def get_financial_history(symbol, statement, cutoff, page=1, *, period_end=None, lake=None):
+    _history_options(period_end, lake, cutoff)
+    result = _financial_page(symbol, statement, cutoff, page)
+    pagination = 'complete' if page == 1 and result['pages'] <= 1 else 'partial'
+    result['coverage'] = _history_coverage([result], pagination, period_end, lake)
+    if result['coverage']['gaps']:
+        result['status'] = 'partial'
+    return result
+
+
+def get_financial_batch(symbols, cutoff, max_queries, *, period_end=None, lake=None):
     """Fetch each company's three first pages before spending budget on older records."""
     timestamp(cutoff, '研究截止')
+    _history_options(period_end, lake, cutoff)
     if not isinstance(symbols, (list, tuple)) or not symbols:
         raise ValueError('请提供公司代码列表')
     for symbol in symbols:
@@ -127,7 +217,7 @@ def get_financial_batch(symbols, cutoff, max_queries):
         key = query['symbol'], query['statement']
         page = query['page']
         try:
-            result = get_financial_history(**query, cutoff=cutoff)
+            result = _financial_page(**query, cutoff=cutoff)
             pages, rows = result['pages'], result['records']
             if (pages != totals.setdefault(key, pages) or pages > 1000
                     or (page < pages and len(rows) < PAGE_SIZE)):
@@ -146,8 +236,9 @@ def get_financial_batch(symbols, cutoff, max_queries):
         results.append(result)
         if page < pages:
             queue.append(dict(query, page=page + 1))
-    status = 'partial' if queue else 'complete'
-    return dict(status='interrupted' if 'error' in calls[-1] else status, data_cutoff=cutoff,
+    pagination = 'interrupted' if 'error' in calls[-1] else 'partial' if queue else 'complete'
+    coverage = _history_coverage(results, pagination, period_end, lake)
+    return dict(status='partial' if coverage['gaps'] else pagination, coverage=coverage, data_cutoff=cutoff,
                 queries_used=len(calls), calls=calls, pending=list(queue), results=results)
 
 
@@ -220,7 +311,7 @@ def search_documents(paths, terms):
 
 
 def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as_of=None, public=False,
-            purpose='default', sources=None, max_queries=None):
+            purpose='default', sources=None, max_queries=None, replay=None, require_replayable=False):
     """Run the optional CNEquity reader outside QuantPilot's incompatible DuckDB environment."""
     if kind not in ('bars', 'financials', 'quotes') or not isinstance(symbols, (list, tuple)) or not symbols:
         raise ValueError('需要查询类型与股票代码列表')
@@ -230,9 +321,7 @@ def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as
     validate_route(purpose, sources, max_queries)
     if not public and (sources is not None or purpose != 'default' or max_queries is not None):
         raise ValueError('仅公开日线支持用途、来源和查询预算')
-    for symbol in symbols:
-        validate_symbol(symbol)
-    codes = [s + ('.SH' if s.startswith('6') else '.SZ') for s in dict.fromkeys(symbols)]
+    codes = list(dict.fromkeys(cn_symbol(symbol) for symbol in symbols))
     if len(codes) > 20:
         raise ValueError('单次最多查询 20 只股票')
     if kind == 'bars':
@@ -244,20 +333,13 @@ def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as
     elif kind == 'financials' and check_date(as_of) > today():
         raise ValueError('财报截止日不能在未来')
     if kind == 'quotes' or (kind == 'bars' and public):
-        if lake is not None:
+        if lake is not None or replay is not None or require_replayable:
             raise ValueError('公开行情不能同时指定本地湖')
         root = None
     else:
         if public or not lake or not Path(lake).is_dir():
             raise ValueError('请指定已存在的本地 CNEquity 数据湖')
         root = str(Path(lake).resolve())
-    python = Path(os.environ.get('QUANTPILOT_CNE_PYTHON',
-                                 '~/.local/share/quantpilot/cnequity-0.32.0/bin/python')).expanduser().absolute()
-    if not python.is_file():
-        raise ValueError('请配置 CNEquity 0.32.0 独立环境 QUANTPILOT_CNE_PYTHON')
-    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'SYSTEMROOT') if k in os.environ}
-    if root is None:
-        env.update({k: os.environ[k] for k in ('HTTPS_PROXY', 'https_proxy', 'QUANTPILOT_SOURCE_STATE') if k in os.environ})
     payload = dict(kind=kind, symbols=codes, root=root)
     if kind == 'bars':
         payload.update(start=start, end=end, adjust=adjust)
@@ -265,11 +347,59 @@ def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as
             payload.update(purpose=purpose, sources=sources, max_queries=max_queries)
     if kind == 'financials':
         payload.update(as_of=as_of)
+    if replay is not None:
+        prior = _input_json(replay)
+        receipt = prior.get('receipt', {})
+        expected = prior.pop('snapshot_sha256', None)
+        if (not isinstance(receipt, dict) or receipt.get('replayable') is not True
+                or not isinstance(receipt.get('dependencies'), dict) or content_hash(prior) != expected):
+            raise ValueError('原查询未锁定版本或快照校验失败')
+        payload['revision_map'] = {name: item.get('revision_id') if isinstance(item, dict) else None
+                                   for name, item in receipt['dependencies'].items()}
+    if replay is not None or require_replayable:
+        payload['require_replayable'] = True
+    result = _cn_worker(payload)
+    if root is not None:
+        result['snapshot_sha256'] = content_hash(result)
+        if replay is not None and result['snapshot_sha256'] != expected:
+            raise ValueError('指定版本与冻结查询、数据或核验结果不一致')
+    return result
+
+
+def _input_json(path):
+    with Path(path).open('rb') as f:
+        raw = f.read(20_000_001)
+    if len(raw) > 20_000_000:
+        raise ValueError('输入超过 20 MB，请分批处理')
+    packet = strict_json(raw, reject_duplicates=True)
+    if not isinstance(packet, dict):
+        raise ValueError('输入须为单个查询结果或财报证据包')
+    return packet
+
+
+def ingest_lake(source, lake):
+    from .cn_lake import prepare_import
+
+    packet = _input_json(source)
+    request = prepare_import(packet, Path(source).parent, Path(lake))
+    return _cn_worker(request)
+
+
+def _cn_worker(payload):
+    python = Path(os.environ.get('QUANTPILOT_CNE_PYTHON',
+                                 '~/.local/share/quantpilot/cnequity-0.32.0/bin/python')).expanduser().absolute()
+    if not python.is_file():
+        raise ValueError('请配置 CNEquity 0.32.0 独立环境 QUANTPILOT_CNE_PYTHON')
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'SYSTEMROOT') if k in os.environ}
+    if payload['root'] is None:
+        env.update({k: os.environ[k] for k in ('HTTPS_PROXY', 'https_proxy', 'QUANTPILOT_SOURCE_STATE') if k in os.environ})
     try:
         proc = subprocess.run([str(python), '-E', '-s', '-B', '-m', 'quantpilot.research.cn_data'],
                               cwd=Path(__file__).resolve().parents[2], env=env, input=json.dumps(payload),
                               text=True, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired as exc:
+        if payload['kind'] == 'ingest':
+            raise ValueError('入库超时，提交状态未知，请先读回核对再重试') from exc
         raise ValueError('CNEquity 查询超过 120 秒，未采用任何结果') from exc
     if proc.returncode:
         raise ValueError((proc.stderr.strip().splitlines() or ['CNEquity 查询失败'])[-1][:300])
@@ -280,12 +410,19 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     commands.add_parser('sources', help='离线查看行情、披露来源和访问方式').set_defaults(action=source_catalog)
+    ingest = commands.add_parser('lake-ingest', help='将获准留存的公开日线或带原件的财报事实增量写入专用湖')
+    ingest.add_argument('source', type=Path)
+    ingest.add_argument('--lake', required=True, type=Path)
+    ingest.set_defaults(action=ingest_lake)
     for name, kind, help_text in [('quotes', 'quotes', '查询新浪、腾讯当前报价'),
                                    ('bars', 'bars', '公开原价日线或本地复权日线'),
                                    ('financials-pit', 'financials', '按上海日期查本地严格财报版本')]:
         command = commands.add_parser(name, help=help_text)
         command.add_argument('symbols', nargs='+')
         command.set_defaults(action=cn_data, kind=kind)
+        if kind != 'quotes':
+            command.add_argument('--replay', type=Path, help='按已保存的本地查询 JSON 重放并比对内容')
+            command.add_argument('--require-replayable', action='store_true', help='拒绝没有提交版本的数据')
         if kind == 'bars':
             command.add_argument('--start', required=True)
             command.add_argument('--end', required=True)
@@ -309,6 +446,7 @@ if __name__ == '__main__':
             command.add_argument('symbol')
         if name == 'financials':
             command.add_argument('statement', choices=STATEMENTS)
+            financial = command
         if name != 'latest-consensus':
             command.add_argument('cutoff', help='带时区的研究截止时间')
             command.add_argument('--page', type=int, default=1)
@@ -317,6 +455,9 @@ if __name__ == '__main__':
     batch.add_argument('symbols', nargs='+')
     batch.add_argument('--cutoff', required=True, help='带时区的研究截止时间')
     batch.add_argument('--max-queries', required=True, type=int, help='每家至少 3 次，合计最多 100 次')
+    for command in (financial, batch):
+        command.add_argument('--period-end', help='指定要核对的季度末 YYYY-MM-DD')
+        command.add_argument('--lake', help='只读核查缺期的严格本地版本，聚合页仍只作线索')
     batch.set_defaults(action=get_financial_batch)
     search = commands.add_parser('documents')
     search.add_argument('paths', nargs='+')

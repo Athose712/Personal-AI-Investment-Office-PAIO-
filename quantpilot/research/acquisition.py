@@ -21,6 +21,11 @@ def validate_symbol(symbol):
         raise ValueError('仅支持沪深 A 股六位代码（60/68/00/30 开头）')
 
 
+def cn_symbol(code):
+    validate_symbol(code)
+    return code + ('.SH' if code.startswith('6') else '.SZ')
+
+
 def validate_range(symbol, start, end):
     validate_symbol(symbol)
     check_date(start)

@@ -165,6 +165,8 @@ def test_amount_upgrade_checks_raw_prices(monkeypatch, replies):
             assert result['status']=='review_required' and not result['amount_ready']
             assert [r['close'] for r in result['conflicts'][0]['versions']]==[10,11]
             assert result['records'][0]['amount'] is None
+            assert result['records'][0]['status'] == 'review_required'
+            assert not result['records'][0]['amount_ready'] and not result['records'][0]['price_ready']
     assert [u.host for u in calls]==[THS,THS]
 
 

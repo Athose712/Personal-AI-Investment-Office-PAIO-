@@ -118,6 +118,40 @@ def pdf_text(raw):
     return result.stdout.decode("utf-8")
 
 
+def _verified_original(row, cutoff, published, source_dir):
+    proof = row.get("version_proof")
+    if (not isinstance(proof, dict) or proof.get("kind") not in {"immutable_original", "archived_version"}
+            or proof.get("source") != row["url"]
+            or row.get("date_provenance") == "user_declared_not_PIT_verified"):
+        return None, "version_unproven"
+    try:
+        proven_at = timestamp(proof.get("available_at"), "version_proof.available_at", date_only=True)
+    except ValueError:
+        return None, "version_unproven"
+    if not published <= proven_at <= cutoff:
+        return None, "version_unproven"
+    digest = row.get("source_sha256")
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        return None, "original_digest_missing"
+    if proof.get("sha256") != digest:
+        return None, "version_digest_mismatch"
+    reference = row.get("retrieval_path")
+    if source_dir is None or not isinstance(reference, str) or not reference.strip() or Path(reference).is_absolute():
+        return None, "original_missing"
+    base = Path(source_dir).resolve()
+    path = (base / reference).resolve()
+    if not path.is_relative_to(base) or not path.is_file():
+        return None, "original_missing"
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(30_000_001)
+    except OSError:
+        return None, "original_missing"
+    if not raw or len(raw) > 30_000_000 or hashlib.sha256(raw).hexdigest() != digest:
+        return None, "original_digest_mismatch"
+    return raw, None
+
+
 class EvidenceStore:
     def __init__(self, root):
         self.root = Path(root)

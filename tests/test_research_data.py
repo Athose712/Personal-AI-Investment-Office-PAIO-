@@ -290,3 +290,56 @@ def test_public_worker_receives_only_requested_route(monkeypatch, tmp_path):
     monkeypatch.setattr(data.subprocess, 'run', run)
     assert data.cn_data('bars',['000001'],public=True,start='2025-02-10',end='2025-02-10',
                         sources=['ths','baostock'],purpose='amount',max_queries=0)['queries']==0
+
+
+def test_disclosed_period_gaps_across_statements_and_quarters(monkeypatch):
+    def fetch(url, *, host):
+        kind = parse_qs(urlsplit(url).query)['reportName'][0].split('_')[-1].lower()
+        periods = ['2025-09-30','2026-03-31','2026-09-30']
+        if kind != 'balance':
+            periods.append('2026-06-30')
+        rows = [dict(dict.fromkeys(data.STATEMENTS[kind], 1), SECURITY_CODE=SYMBOL,
+                     REPORT_DATE=day, NOTICE_DATE='2026-10-30') for day in periods]
+        return json.dumps(dict(success=True, result=dict(data=rows, pages=1))).encode()
+
+    monkeypatch.setattr(data, 'request_bytes', fetch)
+    batch = data.get_financial_batch([SYMBOL], CUTOFF, 3)
+    assert batch['status'] == 'partial' and batch['coverage']['pagination'] == 'complete'
+    assert batch['queries_used'] == 3 and batch['pending'] == []
+    gaps = batch['coverage']['gaps']
+    assert [(g['statement'], g['period_end'], g['basis']) for g in gaps] == [
+        ('income','2025-12-31','quarter_gap'), ('balance','2025-12-31','quarter_gap'),
+        ('balance','2026-06-30','other_statement'), ('cashflow','2025-12-31','quarter_gap')]
+    assert all(g['version_status']=='not_checked' and not g['verified_items'] for g in gaps)
+    one = data.get_financial_history(SYMBOL, 'balance', CUTOFF)
+    assert one['status'] == 'partial' and len(one['coverage']['gaps']) == 2
+
+
+def test_history_no_false_gap_when_more_pages_or_failed(monkeypatch):
+    monkeypatch.setattr(data, 'request_bytes', lambda url, host: financial_page(
+        SYMBOL, parse_qs(urlsplit(url).query)['reportName'][0].split('_')[-1].lower(), 1, 2))
+    target = '2026-03-31'
+    page = data.get_financial_history(SYMBOL, 'balance', CUTOFF, period_end=target)
+    batch = data.get_financial_batch([SYMBOL], CUTOFF, 3, period_end=target)
+    for result in (page,batch):
+        assert result['coverage']['pagination'] == 'partial' and not result['coverage']['gaps']
+    for bad in ['2025-05-01','2026-12-31']:
+        with pytest.raises(ValueError, match='季度末'):
+            data.get_financial_batch([SYMBOL], CUTOFF, 3, period_end=bad)
+
+
+def test_missing_version_no_latest_substitution(monkeypatch, tmp_path):
+    serve(monkeypatch, [], pages=0)
+    calls = []
+
+    def lookup(kind, codes, **options):
+        calls.append((kind,codes,options))
+        return dict(financial_records=[],evidence=[])
+
+    monkeypatch.setattr(data,'cn_data',lookup)
+    page = data.get_financial_history(SYMBOL,'balance',CUTOFF, period_end='2025-12-31',lake=tmp_path)
+    assert calls == [('financials',[SYMBOL],dict(lake=tmp_path,as_of='2026-12-14',require_replayable=True))]
+    assert page['status']=='partial' and not page['records']
+    gap, = page['coverage']['gaps']
+    assert gap['version_status']=='no_verified_version'
+    assert gap['missing_fields']==list(data.STATEMENTS['balance'])

@@ -5,7 +5,7 @@ from collections import Counter
 from datetime import date
 from hashlib import sha256
 
-from .source_policy import BARS, DEFAULT_BARS, PRICE, CoolingDown, record_response, source_attempt, validate_route
+from .source_policy import BARS, DAILY, DEFAULT_BARS, PRICE, CoolingDown, record_response, source_attempt, validate_route
 
 
 def _read(url, headers, receipts):
@@ -26,7 +26,7 @@ def _read(url, headers, receipts):
 
 
 def _valid(row):
-    op, hi, lo, close, volume, amount = (row.get(k) for k in (*PRICE, 'amount'))
+    op, hi, lo, close, volume, amount = (row.get(k) for k in DAILY)
     return (all(type(x) in (float, int) and 0 < x < float('inf') for x in (op, hi, lo, close))
             and lo <= min(op, close) <= max(op, close) <= hi
             and type(volume) is int and 0 < volume < 2**63
@@ -36,7 +36,7 @@ def _valid(row):
 
 def check_bars(records, symbols, sessions, adjust='none'):
     seen = {symbol: set() for symbol in symbols}
-    required = ['open', 'high', 'low', 'close', 'volume', 'amount']
+    required = list(DAILY)
     if adjust != 'none':
         required.extend(['adj_open', 'adj_high', 'adj_low', 'adj_close'])
     gaps, invalid = [], []
@@ -254,6 +254,8 @@ def public_bars(symbols, start, end, *, purpose='default', sources=None, max_que
         result.update(status='partial', unsettled_days=sorted(d.isoformat() for d in pending))
     if conflicts:
         result['status'] = 'review_required'
+        # Some screening clients pass only records, dropping the batch-level veto.
+        records = [dict(r, status='review_required', price_ready=False, amount_ready=False) for r in records]
     present = {r['symbol'] for r in records}
     price_ready = bool(records) and not result['missing_days'] and not conflicts
     return dict(result, records=records, errors=errors, receipts=receipts, retrieved_at=market_time.shanghai_now().isoformat(),

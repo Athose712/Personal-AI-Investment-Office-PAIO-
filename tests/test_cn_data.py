@@ -201,3 +201,50 @@ def test_lake_rejects_invalid_daily_values(lake, tmp_path, bad):
     lake('daily_bars', [bar(DAYS[0], **bad)])
     with pytest.raises(ValueError, match='numeric market-data invariants'):
         lake_data('bars', [SYMBOL], str(tmp_path), '2026-12-21', '2026-12-21')
+
+
+def test_unversioned_parquet_is_not_a_frozen_snapshot(lake, tmp_path):
+    from cnequity.query.receipt import ReadReceiptError
+
+    lake('daily_bars', [bar(d) for d in DAYS])
+    args = ('bars', [SYMBOL], str(tmp_path), '2026-12-21', '2026-12-22')
+    assert not lake_data(*args)['receipt']['replayable']
+    with pytest.raises(ValueError, match='依赖'):
+        lake_data(*args, revision_map={})
+    with pytest.raises(ReadReceiptError, match='revision'):
+        lake_data(*args, require_replayable=True)
+
+
+def test_abort_before_publish_keeps_old_revision(lake, tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from cnequity.storage.lake_write import LakeWrite
+    from equitylake_core import catalog
+    from quantpilot.research.cn_data import _local_extensions
+    from quantpilot.research.cn_lake import commit_import, prepare_import
+
+    if not (Path(sys.prefix) / 'extensions/ducklake.duckdb_extension').is_file():
+        pytest.skip('needs local DuckLake extensions')
+    monkeypatch.setattr(catalog, 'ensure_extensions', _local_extensions)
+    root = tmp_path / 'lake'
+    first, last = (day.isoformat() for day in DAYS)
+
+    def write(day):
+        packet = dict(query=dict(kind='bars', symbols=[SYMBOL], start=first, end=last, adjust='none'),
+                      status='partial', units=dict(prices='CNY', volume='shares', amount='CNY'), route=['ths'],
+                      retrieved_at='2026-12-23T10:00:00+08:00', records=[bar(day, symbol=SYMBOL, source='ths')])
+        return commit_import(prepare_import(packet, tmp_path, root))
+
+    def abort(*args, **kwargs):
+        raise RuntimeError('interrupted')
+
+    args = ('bars', [SYMBOL], str(root), first, last)
+    assert write(first)['written']
+    before = lake_data(*args)
+    with monkeypatch.context() as patch:
+        patch.setattr(LakeWrite, 'publish', abort)
+        with pytest.raises(RuntimeError, match='interrupted'):
+            write(last)
+    assert lake_data(*args) == before
+    assert write(last)['written']
+    assert lake_data(*args)['amount_ready']

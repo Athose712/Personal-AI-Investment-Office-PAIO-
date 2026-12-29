@@ -94,7 +94,66 @@ def test_strict_financials(lake, tmp_path):
     assert empty['status'] == 'no_results' and not empty['records']
 
 
-def test_quotes_retry_only_stale_rows_and_reject_wrong_volume(monkeypatch):
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('change', [
+    {}, {'source': 'other'}, {'fetched_at': datetime(2026, 1, 15, tzinfo=timezone.utc)},
+    {'revision_id': 'same-id'},
+])
+def test_financial_conflict_before_canonical_merge(lake, tmp_path, reverse, change):
+    original = dict(report_period='2025Q3', statement_type='income', item_code='revenue',
+                    announce_date=date(2025, 10, 30), item_value=100.,
+                    revision_id='same-id', fetched_at=datetime(2025, 10, 31, tzinfo=timezone.utc))
+    rows = [original, dict(dict(original, item_value=120., revision_id='changed'), **change),
+            dict(original, item_code='net_profit', item_value=15.),
+            dict(original, item_value=140., announce_date=date(2026, 2, 10),
+                 fetched_at=datetime(2026, 2, 10, tzinfo=timezone.utc))]
+    lake('financial_statement_items', rows[::-1] if reverse else rows)
+    result = lake_data('financials', [SYMBOL], str(tmp_path), as_of='2026-01-31')
+    assert result['status'] == 'review_required'
+    assert [(r['item_code'], r['item_value']) for r in result['records']] == [('net_profit', 15.)]
+    assert [r['item_value'] for r in result['version_conflicts']] == [100., 120.]
+    assert all(r['pit_is_exact'] and r['revision_id'] for r in result['version_conflicts'])
+    assert result['receipt']['pit']['mode'] == 'strict'
+    json.dumps(result, allow_nan=False)
+    corrected = lake_data('financials', [SYMBOL], str(tmp_path), as_of='2026-02-28')
+    assert corrected['status'] == 'complete' and not corrected['version_conflicts']
+    assert {r['item_value'] for r in corrected['records']} == {15., 140.}
+
+
+def test_financial_conflict_excludes_late_and_inexact_rows(lake, tmp_path):
+    first = dict(report_period='2025Q3', statement_type='income', item_code='revenue',
+                 announce_date=date(2025, 10, 30), item_value=100.,
+                 fetched_at=datetime(2025, 10, 31, tzinfo=timezone.utc))
+    midnight = datetime(2025, 12, 31, 16, tzinfo=timezone.utc)
+    rows = [first, first, dict(first, source='vendor_backfill', item_value=101.),
+            dict(first, symbol='000001.SZ', item_value=200.)]
+    for i, key in enumerate(('observed_at', 'fetched_at', 'available_at', 'source_published_at')):
+        rows.append(dict(first, item_value=120. + i, **{key: midnight}))
+    lake('financial_statement_items', rows)
+    early = lake_data('financials', [SYMBOL], str(tmp_path), as_of='2025-12-31')
+    assert early['status'] == 'complete' and not early['version_conflicts']
+    assert [r['item_value'] for r in early['records']] == [100.]
+    late = lake_data('financials', [SYMBOL], str(tmp_path), as_of='2026-01-01')
+    assert late['status'] == 'review_required' and not late['records']
+    assert late['missing_symbols'] == [SYMBOL]
+    assert [r['item_value'] for r in late['version_conflicts']] == [100., 120., 121., 122., 123.]
+
+
+def test_financial_review_refuses_changed_legacy_lake(lake, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cnequity import query
+
+    item = dict(report_period='2025Q3', statement_type='income', item_code='revenue',
+                announce_date=date(2025, 10, 30), item_value=100.)
+    lake('financial_statement_items', [item])
+    monkeypatch.setattr(query, 'dataset_state', lambda *args, **kw: SimpleNamespace(
+        revision_id=None, updated_at='2026-12-24T00:00:00Z'))
+    with pytest.raises(ValueError, match='数据版本发生变化'):
+        lake_data('financials', [SYMBOL], str(tmp_path), as_of='2026-12-25')
+
+
+def test_quotes_retry_only_stale_rows_and_reject_wrong_volume(monkeypatch, tmp_path):
+    monkeypatch.setenv('QUANTPILOT_SOURCE_STATE', str(tmp_path))
     realtime = pytest.importorskip('cnequity.realtime')
     from equitylake_core.realtime import RealtimeReceipt, Session
     from types import SimpleNamespace

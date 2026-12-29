@@ -5,7 +5,7 @@ import json
 import os
 import re
 import socket
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from .billing import api_request
+from .source_policy import CoolingDown, record_response, source_attempt
 from .financial_records import decimal_text, metric
 from .network import PinnedHTTPS, resolve_public
 from .evidence import valid_date
@@ -43,28 +44,35 @@ def output():
     return dict(sources={}, evidence={}, records=[], calculations=[], errors={}, time={})
 
 
-def request_bytes(url, *, host, body=None, accept='application/json', limit=3_000_000, timeout=10):
+def request_bytes(url, *, host, body=None, accept='application/json', limit=3_000_000, timeout=10, api=None):
     connection = None
     try:
-        parsed, ip = resolve_public(url, (host,))
-        connection = PinnedHTTPS(parsed.hostname, ip)
-        connection.timeout = timeout
-        path = parsed.path + ('?' + parsed.query if parsed.query else '')
-        connection.request('POST' if body else 'GET', path, body=body,
-                           headers={'Accept': accept, 'User-Agent': 'QuantPilot-Research/2',
-                                    'Content-Type': 'application/json'})
-        reply = connection.getresponse()
-        if reply.status in (401, 402, 403):
-            raise DataUnavailable('AUTH_REQUIRED', f'{host} 返回 HTTP {reply.status}')
-        if reply.status == 429:
-            raise DataUnavailable('RATE_LIMITED', f'{host} 返回 HTTP 429', retryable=True)
-        if reply.status != 200:
-            raise DataUnavailable('SOURCE_UNAVAILABLE', f'{host} 返回 HTTP {reply.status}',
-                                  retryable=reply.status >= 500)
-        raw = reply.read(limit + 1)
-        if len(raw) > limit:
-            raise DataUnavailable('PARSE_ERROR', f'{host} 响应超过允许大小')
-        return raw
+        with source_attempt(host) as health:
+            parsed, ip = resolve_public(url, (host,))
+            connection = PinnedHTTPS(parsed.hostname, ip)
+            connection.timeout = timeout
+            path = parsed.path + ('?' + parsed.query if parsed.query else '')
+            meter = api_request('行情 API', host, api) if api else nullcontext({})
+            with meter as receipt:
+                connection.request('POST' if body else 'GET', path, body=body,
+                                   headers={'Accept': accept, 'User-Agent': 'QuantPilot-Research/2',
+                                            'Content-Type': 'application/json'})
+                reply = connection.getresponse()
+                receipt['status'] = reply.status
+                record_response(health, reply.status, getattr(reply, 'headers', {}))
+            if reply.status in (401, 402, 403):
+                raise DataUnavailable('AUTH_REQUIRED', f'{host} 返回 HTTP {reply.status}')
+            if reply.status == 429:
+                raise DataUnavailable('RATE_LIMITED', f'{host} 返回 HTTP 429')
+            if reply.status != 200:
+                raise DataUnavailable('SOURCE_UNAVAILABLE', f'{host} 返回 HTTP {reply.status}',
+                                      retryable=reply.status >= 500)
+            raw = reply.read(limit + 1)
+            if len(raw) > limit:
+                raise DataUnavailable('PARSE_ERROR', f'{host} 响应超过允许大小')
+            return raw
+    except CoolingDown as exc:
+        raise DataUnavailable('RATE_LIMITED', f'{host} 在冷却期，本次未请求') from exc
     except (OSError, http.client.HTTPException) as exc:
         raise DataUnavailable('NETWORK_ERROR', f'{host} 网络请求失败（{type(exc).__name__}）', retryable=True) from None
     finally:
@@ -167,9 +175,7 @@ def tushare_query(api, fields, **params):
     if not token:
         raise DataUnavailable('AUTH_REQUIRED', '未配置 TUSHARE_TOKEN')
     body = json.dumps(dict(api_name=api, token=token, params=params, fields=','.join(fields))).encode()
-    with api_request('行情 API', 'api.tushare.pro', api) as receipt:
-        raw = request_bytes('https://api.tushare.pro/', host='api.tushare.pro', body=body)
-        receipt['status'] = 200
+    raw = request_bytes('https://api.tushare.pro/', host='api.tushare.pro', body=body, api=api)
     data = json.loads(raw)
     code = data.get('code')
     if code == 2002:

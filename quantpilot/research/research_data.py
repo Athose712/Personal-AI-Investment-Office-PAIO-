@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from .acquisition import validate_range, validate_symbol
+from .source_policy import BARS, source_catalog, validate_route
 from .evidence import MARKET_TZ, check_date, timestamp, today, valid_date
 from .estimate_history import earnings_surprise, get_estimate_history
 from .filing_research import extract_tables, search_filings
@@ -218,13 +219,17 @@ def search_documents(paths, terms):
     return dict(documents=list(documents.values()), unreadable=unreadable)
 
 
-def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as_of=None, public=False):
+def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as_of=None, public=False,
+            purpose='default', sources=None, max_queries=None):
     """Run the optional CNEquity reader outside QuantPilot's incompatible DuckDB environment."""
     if kind not in ('bars', 'financials', 'quotes') or not isinstance(symbols, (list, tuple)) or not symbols:
         raise ValueError('需要查询类型与股票代码列表')
     if (type(public) is not bool or kind != 'financials' and as_of is not None
             or kind != 'bars' and (public or start is not None or end is not None or adjust != 'none')):
         raise ValueError('日期、复权或公开查询参数与查询类型不符')
+    validate_route(purpose, sources, max_queries)
+    if not public and (sources is not None or purpose != 'default' or max_queries is not None):
+        raise ValueError('仅公开日线支持用途、来源和查询预算')
     for symbol in symbols:
         validate_symbol(symbol)
     codes = [s + ('.SH' if s.startswith('6') else '.SZ') for s in dict.fromkeys(symbols)]
@@ -252,10 +257,12 @@ def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as
         raise ValueError('请配置 CNEquity 0.32.0 独立环境 QUANTPILOT_CNE_PYTHON')
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'TMPDIR', 'SYSTEMROOT') if k in os.environ}
     if root is None:
-        env.update({k: os.environ[k] for k in ('HTTPS_PROXY', 'https_proxy') if k in os.environ})
+        env.update({k: os.environ[k] for k in ('HTTPS_PROXY', 'https_proxy', 'QUANTPILOT_SOURCE_STATE') if k in os.environ})
     payload = dict(kind=kind, symbols=codes, root=root)
     if kind == 'bars':
         payload.update(start=start, end=end, adjust=adjust)
+        if public:
+            payload.update(purpose=purpose, sources=sources, max_queries=max_queries)
     if kind == 'financials':
         payload.update(as_of=as_of)
     try:
@@ -272,6 +279,7 @@ def cn_data(kind, symbols, *, lake=None, start=None, end=None, adjust='none', as
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
+    commands.add_parser('sources', help='离线查看行情、披露来源和访问方式').set_defaults(action=source_catalog)
     for name, kind, help_text in [('quotes', 'quotes', '查询新浪、腾讯当前报价'),
                                    ('bars', 'bars', '公开原价日线或本地复权日线'),
                                    ('financials-pit', 'financials', '按上海日期查本地严格财报版本')]:
@@ -282,6 +290,10 @@ if __name__ == '__main__':
             command.add_argument('--start', required=True)
             command.add_argument('--end', required=True)
             command.add_argument('--adjust', choices=('none', 'qfq', 'hfq'), default='none')
+            command.add_argument('--purpose', choices=['default', 'price', 'amount'], default='default',
+                                 help='公开日线用途，amount 按成交额补缺')
+            command.add_argument('--sources', nargs='+', choices=list(BARS), help='仅允许所列来源，按列出顺序尝试，amount 优先能提供成交额的来源')
+            command.add_argument('--max-queries', type=int, help='本次公开日线允许的提供方查询总数')
             source = command.add_mutually_exclusive_group(required=True)
             source.add_argument('--public', action='store_true')
             source.add_argument('--lake')

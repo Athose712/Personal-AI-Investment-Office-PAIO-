@@ -1,6 +1,6 @@
 # PAIO · 模块 01 数据与取证
 
-本分支发布模块 01 的数据获取功能。使用 Python 3.12，在仓库根目录运行。主入口是 [research_data.py](../quantpilot/research/research_data.py)，输出为 JSON。仓库不包含行情库、个人配置、研究档案或其他模块的投研流程。
+本分支提供模块 01 的数据获取和数据源管理功能。查询按需执行，不含后台定时采集。使用 Python 3.12，在仓库根目录运行。主入口是 [research_data.py](../quantpilot/research/research_data.py)，输出为 JSON。仓库不包含行情库、个人配置、研究档案或其他模块的投研流程。
 
 ## 在本地试用
 
@@ -34,6 +34,18 @@ python -m quantpilot.research.research_data filings 600519 --start 2025-01-01 \
 python -m quantpilot.research.research_data tables report.pdf
 ```
 
+## 数据源管理
+
+运行 `python -m quantpilot.research.research_data sources` 离线查看来源。以下示例只检查预算和来源选择，查询数为零，需先配置下方行情环境。
+
+```bash
+python -m quantpilot.research.research_data bars 000001 --public --start 2025-02-10 --end 2025-02-11 --purpose amount --sources ths baostock --max-queries 0
+```
+
+- 默认顺序维持不变。显式指定 `price` 或 `amount` 时，每股最多两次提供方查询，另可设总额度。跨年请求同花顺每年算一次。指定 `--sources` 后只允许所列来源，金额用途优先有金额的渠道。BaoStock 需明确列入，使用 0.9.4 公共节点。接口权限与可用性由使用者核实。
+- 关注 `attempts`、`receipts`、`price_ready`、`amount_ready`。新浪日线缺金额时仍可使用量价。补金额遇到量价不一致时保留 `conflicts` 待核。严格财报查询额外核对合并前的可见版本，`version_conflicts` 中的冲突科目不会进入 `records`。原查询回执仍保留。
+- 公开请求在 `~/.local/state/quantpilot/source_health.sqlite3` 共享冷却状态，不写入数据湖。429 至少等待 300 秒，到期只有一次恢复探测。来源适配与许可见[第三方说明](../THIRD_PARTY_NOTICES.txt)。
+
 ## 可选行情环境
 
 使用 [CNEquity 0.32.0](https://github.com/rootSunc/CNEquity/tree/ca13fbc4c4975b271e37491c84f2c5a62bcf3d41) 的报价、交易日历、日线解析和版本查询。将该版本的源码目录设置为 `CNE_SRC`，另建环境以隔离 DuckDB 依赖。
@@ -41,8 +53,8 @@ python -m quantpilot.research.research_data tables report.pdf
 ```bash
 python3.12 -m venv .venv-cne
 export QUANTPILOT_CNE_PYTHON="$PWD/.venv-cne/bin/python"
-"$QUANTPILOT_CNE_PYTHON" -m pip install "$CNE_SRC/src/equitylake_core" "$CNE_SRC" "duckdb==2.0.1" "pytest>=8,<10"
-"$QUANTPILOT_CNE_PYTHON" -m pytest -q tests/test_cn_data.py tests/test_cn_daily.py
+"$QUANTPILOT_CNE_PYTHON" -m pip install "$CNE_SRC/src/equitylake_core" "$CNE_SRC" "duckdb==2.0.1" "baostock==0.9.4" "pytest>=8,<10"
+"$QUANTPILOT_CNE_PYTHON" -m pytest -q tests/test_cn_data.py tests/test_cn_daily.py tests/test_source_policy.py
 python -m quantpilot.research.research_data bars 688111 --public --start 2025-02-10 --end 2025-02-11
 ```
 

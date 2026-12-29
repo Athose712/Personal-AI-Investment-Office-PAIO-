@@ -148,7 +148,7 @@ def extract_tables(source, expected=None):
             pending = None
             continue
         if summary := re.fullmatch(rf'前五名(客户|供应商)合计(?:销售|采购)金额[（(]元[）)]({AMOUNT})', compact):
-            sums[summary[1]] = _decimal(summary[2])
+            sums[summary[1]] = dict(amount=summary[2].replace(',', ''), page=page, quote=line)
         if not header or not unit:
             continue
         base = dict(page=page, header_page=header_page, header=header, unit=unit, section=section, quote=line)
@@ -160,9 +160,11 @@ def extract_tables(source, expected=None):
                 continue
             rank, label, amount, pct = row.groups()
             if rank == '合计':
-                if (not amounts or sum(amounts) != _decimal(amount) or
-                        (unit == '元' and section in sums and sums[section] != _decimal(amount))):
-                    issues.append(dict(base, reason='明细、合计或摘要金额冲突'))
+                total, subtotal = _decimal(amount), sum(amounts)
+                reported = sums.get(section) if unit == '元' else None
+                if not amounts or subtotal != total or (reported and _decimal(reported['amount']) != total):
+                    issues.append(dict(base, reason='明细、合计或摘要金额冲突',
+                                       detail_sum=str(subtotal), total=str(total), summary=reported))
                 section = header = None
                 continue
             if int(rank) != len(amounts) + 1 or not 0 <= _decimal(pct) <= 100:

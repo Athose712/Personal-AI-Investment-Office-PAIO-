@@ -24,12 +24,15 @@ class SourceCache:
     def get(self, category, key, ttl, fetch):
         key = (category,key)
         with self.lock:
-            stats = self.stats.setdefault(category,dict(hits=0,attempts=0,joined=0))
+            stats = self.stats.setdefault(category,dict(hits=0,attempts=0,joined=0,expired=0,failed=0))
             cached = self.ready.get(key)
             if cached and cached[0] > self.clock():
                 stats['hits'] += 1
                 self.ready.move_to_end(key)
                 return cached[1]
+            if cached:
+                self.ready.pop(key)
+                stats['expired'] += 1
             future = self.inflight.get(key)
             if future is None:
                 future = self.inflight[key] = Future()
@@ -50,6 +53,8 @@ class SourceCache:
             future.set_result(result)
             return result
         except BaseException as exc:
+            with self.lock:
+                stats['failed'] += 1
             future.set_exception(exc)
             raise
         finally:

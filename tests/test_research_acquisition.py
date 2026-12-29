@@ -196,6 +196,9 @@ def test_tables_rolled_header_and_totals(tmp_path):
     assert result['records'][0]['unit'] == '万元' and result['records'][0]['gross_margin_pct'] == '30'
     assert result['records'][2]['page'] == 5 and result['records'][2]['header_page'] == 4
     assert len(result['issues']) == 2 and result['status'] == 'review_required'
+    issue = result['issues'][-1]
+    assert issue['detail_sum'] == issue['total'] == '100' and issue['page'] == 5
+    assert issue['summary'] == dict(amount='99', page=4, quote='前五名供应商合计采购金额（元）99')
     with pytest.raises(ValueError):
         tools.extract_tables(source, 'wrong')
 

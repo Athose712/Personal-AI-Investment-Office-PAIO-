@@ -13,6 +13,7 @@ from .evidence import MAX_BYTES, html_text, pdf_text
 from .billing import ProviderUnavailable, api_request
 from .context import atomic_json, research_event, strict_json
 from .source_cache import cached
+from .source_policy import record_response, source_attempt
 
 
 FILING_DOMAINS = ('cninfo.com.cn', 'hkexnews.hk')
@@ -141,8 +142,10 @@ def _fetch_text(parsed, ip, require_pdf):
         path += "?" + parsed.query
     connection = PinnedHTTPS(parsed.hostname, ip)
     try:
-        connection.request("GET", path, headers={"User-Agent": "QuantPilot-Research/0.1", "Accept": "text/html,text/plain,application/pdf"})
-        response = connection.getresponse()
+        with source_attempt(parsed.hostname) as health:
+            connection.request("GET", path, headers={"User-Agent": "QuantPilot-Research/0.1", "Accept": "text/html,text/plain,application/pdf"})
+            response = connection.getresponse()
+            record_response(health, response.status, getattr(response, 'headers', {}))
         if response.status != 200:
             raise ValueError(f"资料抓取返回 HTTP {response.status}；不自动跟随跳转")
         content_type = response.getheader("Content-Type", "").lower()
@@ -187,12 +190,14 @@ def _request_json(parsed, ip, form):
     connection = PinnedHTTPS(parsed.hostname, ip)
     try:
         path = parsed.path + ('?' + parsed.query if parsed.query else '')
-        connection.request('POST' if form is not None else 'GET', path,
-                           body=urlencode(form).encode() if form is not None else None,
-                           headers={'User-Agent': 'Mozilla/5.0 QuantPilot/0.1',
-                                    'Content-Type': 'application/x-www-form-urlencoded',
-                                    'Referer': 'https://' + parsed.hostname + '/'})
-        response = connection.getresponse()
+        with source_attempt(parsed.hostname) as health:
+            connection.request('POST' if form is not None else 'GET', path,
+                               body=urlencode(form).encode() if form is not None else None,
+                               headers={'User-Agent': 'Mozilla/5.0 QuantPilot/0.1',
+                                        'Content-Type': 'application/x-www-form-urlencoded',
+                                        'Referer': 'https://' + parsed.hostname + '/'})
+            response = connection.getresponse()
+            record_response(health, response.status, getattr(response, 'headers', {}))
         raw = response.read(MAX_BYTES + 1)
         if response.status != 200 or len(raw) > MAX_BYTES:
             raise ValueError(f'结构化资料请求失败 HTTP {response.status} 或超过 2 MB；不自动跳转')

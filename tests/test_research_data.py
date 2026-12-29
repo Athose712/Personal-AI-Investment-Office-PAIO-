@@ -266,3 +266,27 @@ def test_cn_data_isolates_environment_and_normalizes_codes(monkeypatch, tmp_path
     monkeypatch.setattr(data.subprocess, 'run', run)
     result = data.cn_data('financials', ['600519', '000001', '600519'], lake=tmp_path, as_of='2025-12-31')
     assert result['status'] == 'no_results'
+
+
+def test_only_public_bars_accept_routing_options():
+    for kwargs in (dict(sources=['ths','ths']), dict(sources=['unknown']), dict(max_queries=True),
+                   dict(max_queries=-1), dict(purpose='future')):
+        with pytest.raises(ValueError):
+            data.cn_data('bars',['000001'],public=True,start='2025-02-10',end='2025-02-10',**kwargs)
+    with pytest.raises(ValueError):
+        data.cn_data('quotes',['000001'],sources=['sina'])
+
+
+def test_public_worker_receives_only_requested_route(monkeypatch, tmp_path):
+    monkeypatch.setenv('QUANTPILOT_CNE_PYTHON',sys.executable)
+    monkeypatch.setenv('QUANTPILOT_SOURCE_STATE',str(tmp_path))
+    monkeypatch.setenv('TUSHARE_TOKEN','not-for-this-worker')
+    def run(command, **opts):
+        assert opts['env']['QUANTPILOT_SOURCE_STATE']==str(tmp_path)
+        assert 'TUSHARE_TOKEN' not in opts['env']
+        query=json.loads(opts['input'])
+        assert query['purpose']=='amount' and query['sources']==['ths','baostock'] and query['max_queries']==0
+        return data.subprocess.CompletedProcess(command,0,'{"queries":0}')
+    monkeypatch.setattr(data.subprocess, 'run', run)
+    assert data.cn_data('bars',['000001'],public=True,start='2025-02-10',end='2025-02-10',
+                        sources=['ths','baostock'],purpose='amount',max_queries=0)['queries']==0

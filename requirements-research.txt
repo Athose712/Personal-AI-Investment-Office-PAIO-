@@ -1,0 +1,4 @@
+# Optional public paper and market-data acquisition.
+# Requires Python >=3.10; use the project's recommended Python 3.11/3.12.
+pypdf==7.0.0
+baostock==0.9.4
